@@ -624,4 +624,72 @@ def test_no_clipped_buttons_on_home_or_workspace(qapp, app_env):
             assert btn.width() >= hint.width(), f"Workspace button '{btn.text()}' width clipped: {btn.width()} < {hint.width()}"
 
 
+def test_delete_failed_footage_and_selected_from_queue(qapp, app_env):
+    from storage.models import UploadRecord, UploadStatus, AlbumRecord, EventProject
+    from unittest.mock import patch
+    from PySide6.QtWidgets import QMessageBox
+
+    db = app_env["db"]
+    window = app_env["window"]
+
+    # Create event project with 2 albums
+    a1 = db.create_or_update_album(AlbumRecord(google_album_id="A1", title="Slowmo", is_writeable=True))
+    a2 = db.create_or_update_album(AlbumRecord(google_album_id="A2", title="Goal", is_writeable=True))
+    proj = db.create_event_project(EventProject(venue_name="Sier", team_name="Futura", slowmo_album_id=a1.id, goal_album_id=a2.id))
+
+    # Add 2 jobs: 1 uploaded, 1 failed
+    j1 = db.insert_job(Job(original_filename="C0001.MP4", source_path="/tmp/C0001.MP4", file_size=1000, file_extension=".mp4", project_id=proj.id, clip_category="SLOWMO", status=JobStatus.UPLOADED))
+    j2 = db.insert_job(Job(original_filename="C0002.MP4", source_path="/tmp/C0002.MP4", file_size=2000, file_extension=".mp4", project_id=proj.id, clip_category="SLOWMO", status=JobStatus.COMPLETED))
+    db.create_upload_record(UploadRecord(job_id=j2.id, output_path="/tmp/out2.mp4", original_filename="C0002.MP4", file_size=2000, file_hash="hash2", status=UploadStatus.FAILED, error_message="Network error"))
+
+    window.open_event_workspace(proj.id)
+    window.show()
+    qapp.processEvents()
+
+    assert not window.delete_failed_btn.isHidden()
+    assert not window.retry_selected_btn.isHidden()
+
+    # Click delete failed with mock confirmation
+    with patch.object(QMessageBox, "question", return_value=QMessageBox.Yes):
+        window._on_delete_failed_clicked()
+        qapp.processEvents()
+
+    # j2 should be deleted, j1 should remain
+    jobs_after = db.get_jobs_by_project(proj.id)
+    assert len(jobs_after) == 1
+    assert jobs_after[0].id == j1.id
+
+    # delete_failed_btn and retry_selected_btn should now be hidden
+    assert window.delete_failed_btn.isHidden()
+    assert window.retry_selected_btn.isHidden()
+
+
+def test_website_sync_unblocked_when_failed_footage_exists(qapp, app_env):
+    from storage.models import UploadRecord, UploadStatus, AlbumRecord, EventProject
+
+    db = app_env["db"]
+    window = app_env["window"]
+
+    a1 = db.create_or_update_album(AlbumRecord(google_album_id="A1", title="Slowmo", is_writeable=True, shareable_url="https://photos.app.goo.gl/slow123"))
+    a2 = db.create_or_update_album(AlbumRecord(google_album_id="A2", title="Goal", is_writeable=True, shareable_url="https://photos.app.goo.gl/goal456"))
+    proj = db.create_event_project(EventProject(venue_name="Sier", team_name="Futura", slowmo_album_id=a1.id, goal_album_id=a2.id))
+
+    # 1 uploaded, 1 failed
+    j1 = db.insert_job(Job(original_filename="C0001.MP4", source_path="/tmp/C0001.MP4", file_size=1000, file_extension=".mp4", project_id=proj.id, clip_category="SLOWMO", status=JobStatus.UPLOADED))
+    j2 = db.insert_job(Job(original_filename="C0002.MP4", source_path="/tmp/C0002.MP4", file_size=2000, file_extension=".mp4", project_id=proj.id, clip_category="SLOWMO", status=JobStatus.COMPLETED))
+    db.create_upload_record(UploadRecord(job_id=j2.id, output_path="/tmp/out2.mp4", original_filename="C0002.MP4", file_size=2000, file_hash="hash2", status=UploadStatus.FAILED, error_message="Network error"))
+
+    window.open_event_workspace(proj.id)
+    qapp.processEvents()
+
+    # Verify that ready_to_send_now evaluates to True because album links exist and videos are uploaded
+    jobs = window._get_workspace_jobs()
+    non_marker = [j for j in jobs if j.clip_category != "MARKER"]
+    has_uploaded = any(j.status == JobStatus.UPLOADED for j in non_marker)
+    s_url, g_url = window._get_event_google_urls(proj)
+    ready_to_send_now = bool(s_url and g_url and has_uploaded)
+    assert ready_to_send_now is True
+
+
+
 

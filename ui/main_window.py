@@ -179,6 +179,8 @@ class MainWindow(QMainWindow):
 
         self.queue_table = QueueTableWidget(body_widget)
         self.queue_table.itemSelectionChanged.connect(self._update_action_buttons)
+        self.queue_table.delete_jobs_requested.connect(self._on_delete_jobs_from_queue)
+        self.queue_table.retry_jobs_requested.connect(lambda ids: self._on_retry_selected_clicked(targeted_ids=ids))
         body_layout.addWidget(self.queue_table, 1)
 
         ws_layout.addWidget(body_widget, 1)
@@ -443,6 +445,16 @@ class MainWindow(QMainWindow):
         self.retry_selected_btn.setVisible(False)
         self.retry_selected_btn.setEnabled(False)
         btn_row.addWidget(self.retry_selected_btn)
+
+        # Delete Failed (Action - Right, visible ONLY when failed items exist)
+        self.delete_failed_btn = QPushButton("Hapus yang Gagal", bar)
+        self.delete_failed_btn.setIcon(svg_icon("trash", color="#d93025", size=14))
+        self.delete_failed_btn.setObjectName("btnDanger")
+        self.delete_failed_btn.setToolTip("Hapus footage yang gagal dari antrean agar tidak menghambat pengiriman ke website")
+        self.delete_failed_btn.clicked.connect(self._on_delete_failed_clicked)
+        self.delete_failed_btn.setVisible(False)
+        self.delete_failed_btn.setEnabled(False)
+        btn_row.addWidget(self.delete_failed_btn)
 
         # Mini Soccer Docs Website Sync (Primary Action in Match / Dual Album mode)
         self.website_sync_btn = QPushButton("Upload / Kirim ke Website", bar)
@@ -1176,10 +1188,22 @@ class MainWindow(QMainWindow):
                     self.retry_selected_btn.setText(f"Retry Selected ({selected_failed_count})")
                 else:
                     self.retry_selected_btn.setText(f"Upload Ulang yang Gagal ({len(all_failed)})")
+
+                if hasattr(self, "delete_failed_btn"):
+                    self.delete_failed_btn.setVisible(True)
+                    self.delete_failed_btn.setEnabled(True)
+                    if selected_failed_count > 0:
+                        self.delete_failed_btn.setText(f"Hapus Terpilih ({selected_failed_count})")
+                    else:
+                        self.delete_failed_btn.setText(f"Hapus yang Gagal ({len(all_failed)})")
             else:
                 self.retry_selected_btn.setVisible(False)
                 self.retry_selected_btn.setEnabled(False)
                 self.retry_selected_btn.setText("Retry Selected")
+                if hasattr(self, "delete_failed_btn"):
+                    self.delete_failed_btn.setVisible(False)
+                    self.delete_failed_btn.setEnabled(False)
+                    self.delete_failed_btn.setText("Hapus yang Gagal")
 
         self.rotate_upload_btn.style().unpolish(self.rotate_upload_btn)
         self.rotate_upload_btn.style().polish(self.rotate_upload_btn)
@@ -1332,12 +1356,74 @@ class MainWindow(QMainWindow):
         self.worker.batch_finished.connect(self._on_batch_finished)
         self.worker.start()
 
-    def _on_retry_selected_clicked(self) -> None:
+    def _on_delete_failed_clicked(self) -> None:
+        """Delete failed videos from the queue so they no longer block progress or website sync."""
+        if (self.worker and self.worker.isRunning()) or (self.upload_worker and self.upload_worker.isRunning()):
+            return
+
+        upload_map = self._get_upload_records_map()
+        selected_ids = self.queue_table.get_selected_job_ids() if hasattr(self, "queue_table") else []
+        jobs_by_id = {j.id: j for j in self._get_workspace_jobs() if j.id is not None}
+
+        selected_failed = [
+            jid for jid in selected_ids
+            if jid in jobs_by_id and self._is_job_failed(jobs_by_id[jid], upload_map)
+        ]
+        target_ids = selected_failed if selected_failed else [j.id for j in self._get_workspace_jobs() if self._is_job_failed(j, upload_map) and j.id is not None]
+
+        if not target_ids:
+            QMessageBox.information(self, "Tidak Ada yang Gagal", "Tidak ada video yang gagal di antrean saat ini.")
+            return
+
+        count = len(target_ids)
+        confirm = QMessageBox.question(
+            self,
+            "Konfirmasi Hapus Footage Gagal",
+            f"Hapus {count} footage yang gagal/error dari antrean?\n\n"
+            "File footage asli di kartu memori/storage Anda tetap aman dan tidak akan dihapus.",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.Yes,
+        )
+        if confirm != QMessageBox.Yes:
+            return
+
+        self._delete_jobs_from_storage(target_ids)
+
+    def _on_delete_jobs_from_queue(self, job_ids: List[int]) -> None:
+        """Handle user deleting one or more jobs via keyboard (Delete/Backspace) or context menu."""
+        if not job_ids:
+            return
+        if (self.worker and self.worker.isRunning()) or (self.upload_worker and self.upload_worker.isRunning()):
+            QMessageBox.warning(self, "Proses Sedang Berjalan", "Tunggu hingga proses selesai atau batalkan proses terlebih dahulu sebelum menghapus item dari antrean.")
+            return
+
+        count = len(job_ids)
+        title = "Hapus Video dari Antrean"
+        msg = f"Hapus {count} video dari antrean?\n\nFile asli Anda tetap aman dan tidak akan dihapus." if count > 1 else "Hapus video ini dari antrean?\n\nFile asli Anda tetap aman dan tidak akan dihapus."
+        confirm = QMessageBox.question(
+            self,
+            title,
+            msg,
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.Yes,
+        )
+        if confirm != QMessageBox.Yes:
+            return
+
+        self._delete_jobs_from_storage(job_ids)
+
+    def _delete_jobs_from_storage(self, job_ids: List[int]) -> None:
+        deleted = self.db.delete_jobs(job_ids)
+        self._load_persisted_jobs()
+        self._refresh_album_hub()
+        self.statusBar().showMessage(f"Berhasil menghapus {deleted} video dari antrean.", 5000)
+
+    def _on_retry_selected_clicked(self, targeted_ids: Optional[List[int]] = None) -> None:
         """Retry failed videos (selected in table, or all failed jobs if none selected)."""
         if (self.worker and self.worker.isRunning()) or (self.upload_worker and self.upload_worker.isRunning()):
             return
 
-        selected_ids = self.queue_table.get_selected_job_ids()
+        selected_ids = targeted_ids if targeted_ids is not None else self.queue_table.get_selected_job_ids()
         jobs_by_id = {j.id: j for j in self._get_workspace_jobs() if j.id is not None}
         upload_map = self._get_upload_records_map()
 
@@ -1358,14 +1444,31 @@ class MainWindow(QMainWindow):
                 )
                 return
 
-        rotate_retry_ids = [j.id for j in selected_failed if j.status == JobStatus.FAILED and j.id is not None]
-        upload_retry_ids = [
-            j.id for j in selected_failed
-            if j.status == JobStatus.COMPLETED
-            and j.id is not None
-            and j.processed_path
-            and os.path.isfile(j.processed_path)
-        ]
+        rotate_retry_ids: List[int] = []
+        upload_retry_ids: List[int] = []
+
+        from core.metadata_extractor import MetadataExtractor
+        for j in selected_failed:
+            if j.id is None:
+                continue
+            has_valid_processed = False
+            if j.processed_path and os.path.isfile(j.processed_path) and os.path.getsize(j.processed_path) > 0:
+                try:
+                    meta = MetadataExtractor.extract_metadata(j.processed_path)
+                    if meta.is_valid_video and meta.duration and meta.duration > 0:
+                        has_valid_processed = True
+                        actual_hash = RotationEngine._compute_file_sha256(j.processed_path)
+                        if actual_hash != j.processed_hash:
+                            self.db.update_job_processed_hash(j.id, actual_hash)
+                            j.processed_hash = actual_hash
+                except Exception:
+                    has_valid_processed = False
+
+            if has_valid_processed:
+                upload_retry_ids.append(j.id)
+            else:
+                self.db.reset_job_for_retry(j.id)
+                rotate_retry_ids.append(j.id)
 
         if rotate_retry_ids:
             if not self.auth_manager.is_connected() and upload_retry_ids:
@@ -1794,13 +1897,16 @@ class MainWindow(QMainWindow):
 
         jobs = self._get_workspace_jobs()
         non_marker = [j for j in jobs if j.clip_category != "MARKER"]
+        upload_map = self._get_upload_records_map()
         has_uploaded = any(j.status == JobStatus.UPLOADED for j in non_marker)
+        has_failed = any(self._is_job_failed(j, upload_map) for j in non_marker)
         has_pending_to_upload = any(
-            j.status in (JobStatus.READY, JobStatus.PENDING, JobStatus.STAGED, JobStatus.ANALYZED, JobStatus.FAILED, JobStatus.COMPLETED)
+            j.status in (JobStatus.READY, JobStatus.PENDING, JobStatus.STAGED, JobStatus.ANALYZED, JobStatus.COMPLETED)
+            and not self._is_job_failed(j, upload_map)
             for j in non_marker
         )
         s_url, g_url = self._get_event_google_urls(proj)
-        ready_to_send_now = bool(s_url and g_url and has_uploaded and not has_pending_to_upload)
+        ready_to_send_now = bool(s_url and g_url and has_uploaded)
 
         client = self.website_client or MiniSoccerDocsClient()
         dlg = WebsiteSyncDialog(
@@ -1856,6 +1962,11 @@ class MainWindow(QMainWindow):
 
         if ready_to_send_now:
             self._start_website_ingest(updated_proj.id)
+            if has_failed:
+                self.statusBar().showMessage(
+                    "Data pertandingan dikirim ke website. Catatan: Terdapat video gagal/belum terupload di antrean.",
+                    7000,
+                )
         elif has_pending_to_upload:
             if not self.auth_manager.is_connected():
                 QMessageBox.information(

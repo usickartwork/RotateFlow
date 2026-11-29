@@ -496,7 +496,47 @@ class DatabaseManager:
         """Delete a single job by id upon explicit user action."""
         with self._get_connection() as conn:
             cursor = conn.cursor()
+            cursor.execute("DELETE FROM uploads WHERE job_id = ?;", (job_id,))
             cursor.execute("DELETE FROM jobs WHERE id = ?;", (job_id,))
+            conn.commit()
+            return cursor.rowcount > 0
+
+    def delete_jobs(self, job_ids: List[int]) -> int:
+        """Delete multiple jobs by id upon explicit user action."""
+        if not job_ids:
+            return 0
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            placeholders = ",".join("?" for _ in job_ids)
+            cursor.execute(f"DELETE FROM uploads WHERE job_id IN ({placeholders});", job_ids)
+            cursor.execute(f"DELETE FROM jobs WHERE id IN ({placeholders});", job_ids)
+            conn.commit()
+            return cursor.rowcount
+
+    def update_job_processed_hash(self, job_id: int, new_hash: str) -> bool:
+        """Update the processed_hash recorded for a job."""
+        now = datetime.utcnow().isoformat()
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                UPDATE jobs
+                SET processed_hash = ?, updated_at = ?
+                WHERE id = ?;
+            """, (new_hash, now, job_id))
+            conn.commit()
+            return cursor.rowcount > 0
+
+    def reset_job_for_retry(self, job_id: int) -> bool:
+        """Reset a failed job and clear its upload record so it can be cleanly retried."""
+        now = datetime.utcnow().isoformat()
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                UPDATE jobs
+                SET status = 'READY', error_message = NULL, updated_at = ?
+                WHERE id = ?;
+            """, (now, job_id))
+            cursor.execute("DELETE FROM uploads WHERE job_id = ?;", (job_id,))
             conn.commit()
             return cursor.rowcount > 0
 

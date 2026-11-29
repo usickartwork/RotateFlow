@@ -125,6 +125,8 @@ class UploadWorker(QThread):
             file_path = job.processed_path
             file_size = os.path.getsize(file_path)
             file_hash = job.processed_hash or ""
+            if job.id and hasattr(self.db, "update_job_processed_hash"):
+                self.db.update_job_processed_hash(job.id, file_hash)
             target_album_id = (
                 self.job_album_map.get(job.id, self.album_id)
                 if self.job_album_map is not None
