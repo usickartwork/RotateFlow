@@ -1,8 +1,9 @@
 """Dialog for managing saved mini soccer arenas (Add, Browse photo, List, Delete, Sync to Website)."""
+import base64
 import os
 from typing import Optional, List, Dict, Any
-from PySide6.QtCore import Qt, Signal, QThread
-from PySide6.QtGui import QPixmap
+from PySide6.QtCore import Qt, Signal, QThread, QBuffer, QIODevice, QByteArray
+from PySide6.QtGui import QPixmap, QImage
 from PySide6.QtWidgets import (
     QDialog,
     QVBoxLayout,
@@ -24,25 +25,78 @@ from core.minisoccer_docs import (
     MiniSoccerDocsClient,
     MiniSoccerDocsError,
     resolve_venue_image_url,
+    file_to_image_data_url,
 )
 from .icons import svg_icon, svg_pixmap
 
 
+def compress_local_image_data_url(file_path: str, max_size: int = 800) -> Optional[str]:
+    """Compress a local image file to a lightweight data URL to avoid hitting serverless payload limits."""
+    if not file_path or not os.path.isfile(file_path):
+        return None
+    try:
+        img = QImage(file_path)
+        if img.isNull():
+            return file_to_image_data_url(file_path)
+        if img.width() > max_size or img.height() > max_size:
+            img = img.scaled(max_size, max_size, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        ba = QByteArray()
+        buf = QBuffer(ba)
+        buf.open(QIODevice.WriteOnly)
+        img.save(buf, "JPEG", 82)
+        buf.close()
+        b64 = base64.b64encode(ba.data().data()).decode("utf-8")
+        return f"data:image/jpeg;base64,{b64}"
+    except Exception:
+        return file_to_image_data_url(file_path)
+
+
 class VenuesSyncWorker(QThread):
-    """Background worker sending saved arenas to POST /api/rotateflow/venues."""
+    """Background worker synchronizing arenas between RotateFlow database and website."""
 
     sync_succeeded = Signal(dict)
     sync_failed = Signal(str)
 
-    def __init__(self, client: MiniSoccerDocsClient, venues_payload: List[Dict[str, Any]], mode: str = "replace", parent=None):
+    def __init__(
+        self,
+        client: MiniSoccerDocsClient,
+        venues_payload: Optional[List[Dict[str, Any]]] = None,
+        db: Optional[DatabaseManager] = None,
+        mode: str = "replace",
+        parent=None,
+    ):
         super().__init__(parent)
         self.client = client
         self.venues_payload = venues_payload
+        self.db = db
         self.mode = mode
 
     def run(self) -> None:
         try:
-            res = self.client.sync_venues(venues=self.venues_payload, mode=self.mode)
+            # 1. Pull remote venues from website if db provided
+            if self.db is not None and hasattr(self.client, "fetch_venues"):
+                try:
+                    remote_venues = self.client.fetch_venues()
+                    for rv in remote_venues:
+                        r_name = (rv.get("name") or "").strip()
+                        r_img = rv.get("imageUrl") or None
+                        r_city = rv.get("city") or None
+                        if r_name:
+                            self.db.save_arena(name=r_name, image_url=r_img, city=r_city)
+                except Exception:
+                    pass
+
+            # 2. Push local venues to website with mode="upsert" (preserves existing)
+            payload = self.venues_payload
+            if payload is None and self.db is not None:
+                payload = prepare_venues_payload(self.db.get_all_arenas())
+
+            res = {}
+            if payload:
+                res = self.client.sync_venues(venues=payload, mode=self.mode)
+            elif self.client and hasattr(self.client, "fetch_venues"):
+                res = {"ok": True, "count": len(self.db.get_all_arenas()) if self.db else 0}
+
             self.sync_succeeded.emit(res)
         except Exception as e:
             self.sync_failed.emit(str(e))
@@ -52,11 +106,18 @@ def prepare_venues_payload(arenas: List[ArenaRecord]) -> List[Dict[str, Any]]:
     """Build the venues list required by POST /api/rotateflow/venues."""
     payload: List[Dict[str, Any]] = []
     for arena in arenas:
+        img_val = arena.image_url
+        if img_val and not (img_val.startswith("http://") or img_val.startswith("https://") or img_val.startswith("data:")):
+            if os.path.isfile(img_val):
+                img_val = compress_local_image_data_url(img_val)
+        else:
+            img_val = resolve_venue_image_url(img_val)
+
         item = {
             "id": arena.slug,
             "name": arena.name,
             "city": arena.city or "",
-            "imageUrl": resolve_venue_image_url(arena.image_url) or "",
+            "imageUrl": img_val or "",
         }
         payload.append(item)
     return payload
@@ -243,6 +304,8 @@ class ManageArenasDialog(QDialog):
         self.setModal(True)
         self._init_ui()
         self.reload_arenas()
+        if self.db and len(self.db.get_all_arenas()) == 0:
+            self._trigger_background_sync(show_success_popup=False)
 
     def _init_ui(self) -> None:
         layout = QVBoxLayout(self)
@@ -371,38 +434,41 @@ class ManageArenasDialog(QDialog):
             self.table.setCellWidget(row_idx, 3, action_widget)
 
     def _trigger_background_sync(self, show_success_popup: bool = False) -> None:
-        """Trigger non-blocking background sync of all venues to Mini Soccer Docs website."""
-        arenas = self.db.get_all_arenas()
-        payload = prepare_venues_payload(arenas)
-
+        """Trigger non-blocking bidirectional sync of all venues with Mini Soccer Docs website."""
         if self._sync_worker and self._sync_worker.isRunning():
-            return
+            if show_success_popup:
+                self._sync_worker.wait(5000)
+            else:
+                return
 
         self.sync_btn.setEnabled(False)
         self.sync_btn.setText("Menyinkronkan...")
-        self.sync_status_label.setText("Menyinkronkan daftar arena ke website...")
+        self.sync_status_label.setText("Menyinkronkan daftar arena dengan website...")
         self.sync_status_label.setStyleSheet("font-size: 11px; color: #1a73e8;")
 
         self._sync_worker = VenuesSyncWorker(
             client=self.website_client,
-            venues_payload=payload,
+            db=self.db,
             mode="replace",
             parent=self,
         )
 
         def _on_success(res):
+            self.reload_arenas()
             self.sync_btn.setEnabled(True)
             self.sync_btn.setText("Sync ke Website")
-            self.sync_status_label.setText(f"Sinkronisasi berhasil ({len(payload)} arena terkirim ke website).")
+            count = len(self.db.get_all_arenas()) if self.db else 0
+            self.sync_status_label.setText(f"Sinkronisasi berhasil ({count} arena tersedia).")
             self.sync_status_label.setStyleSheet("font-size: 11px; color: #1e8e3e;")
             if show_success_popup:
                 QMessageBox.information(
                     self,
                     "Sinkronisasi Berhasil",
-                    f"Sebanyak {len(payload)} arena berhasil disinkronkan ke website Mini Soccer Docs."
+                    f"Sebanyak {count} arena berhasil disinkronkan dengan website Mini Soccer Docs."
                 )
 
         def _on_failure(err):
+            self.reload_arenas()
             self.sync_btn.setEnabled(True)
             self.sync_btn.setText("Sync ke Website")
             self.sync_status_label.setText(f"Gagal sinkronisasi website: {err}")

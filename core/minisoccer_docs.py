@@ -201,6 +201,35 @@ class MiniSoccerDocsClient:
 
         return data
 
+    def fetch_venues(self, timeout: float = 10.0) -> List[Dict[str, Any]]:
+        """
+        Fetches saved venues/arenas from GET {MINISOCCER_DOCS_URL}/api/rotateflow/venues.
+        Returns list of venue dicts: [{"id": "...", "name": "...", "city": "...", "imageUrl": "..."}, ...]
+        """
+        self._validate_config()
+        url = f"{self.config.base_url}/api/rotateflow/venues"
+        try:
+            resp = self.session.get(
+                url,
+                headers=self._headers(),
+                timeout=timeout,
+            )
+        except requests.RequestException as e:
+            raise MiniSoccerDocsError(f"Gagal menghubungkan ke endpoint venues ({url}): {e}") from e
+
+        try:
+            data = resp.json()
+        except ValueError:
+            data = {}
+
+        if not (200 <= resp.status_code < 300) or not data.get("ok", True):
+            detail = data.get("error") or data.get("message") or resp.text[:200]
+            raise MiniSoccerDocsError(
+                f"Gagal memuat daftar arena dari website ({resp.status_code}): {detail}"
+            )
+
+        return data.get("venues", [])
+
     def sync_venues(
         self,
         venues: List[Dict[str, Any]],

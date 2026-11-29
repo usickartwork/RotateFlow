@@ -448,19 +448,16 @@ class WebsiteSyncDialog(QDialog):
             self._load_saved_arenas()
 
     def _sync_arenas_to_website_on_open(self) -> None:
-        """Silently sync saved arenas to website when opening publish/sync form."""
+        """Silently sync saved arenas with website when opening publish/sync form."""
         if not self.db:
             return
-        arenas = self.db.get_all_arenas()
-        if not arenas:
-            return
-        payload = prepare_venues_payload(arenas)
         worker = VenuesSyncWorker(
             client=self.website_client,
-            venues_payload=payload,
+            db=self.db,
             mode="replace",
             parent=self,
         )
+        worker.sync_succeeded.connect(lambda _: self._load_saved_arenas())
         # Background worker runs silently without blocking form open
         worker.start()
         self._venues_worker = worker

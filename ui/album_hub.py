@@ -22,7 +22,7 @@ from storage.database import DatabaseManager
 from core.minisoccer_docs import MiniSoccerDocsClient
 from core.upload_engine import validate_google_photos_url
 from .icons import svg_icon
-from .arena_dialog import ManageArenasDialog
+from .arena_dialog import ManageArenasDialog, VenuesSyncWorker
 
 
 class CreateDualAlbumDialog(QDialog):
@@ -38,11 +38,13 @@ class CreateDualAlbumDialog(QDialog):
         self.db = db
         self.website_client = website_client or MiniSoccerDocsClient()
         self.selected_arena: Optional[ArenaRecord] = None
+        self._venues_worker: Optional[VenuesSyncWorker] = None
         self.setWindowTitle("Create Dual Album Event")
         self.setMinimumWidth(500)
         self.setModal(True)
         self._init_ui()
         self._load_saved_arenas()
+        self._sync_arenas_to_website_on_open()
 
     def _init_ui(self) -> None:
         layout = QVBoxLayout(self)
@@ -133,6 +135,20 @@ class CreateDualAlbumDialog(QDialog):
                 self.arena_combo.addItem(arena.name, userData=arena)
 
         self.arena_combo.blockSignals(False)
+
+    def _sync_arenas_to_website_on_open(self) -> None:
+        """Silently sync saved arenas from/to website on open to ensure fresh list."""
+        if not self.db or not self.website_client:
+            return
+        worker = VenuesSyncWorker(
+            client=self.website_client,
+            db=self.db,
+            mode="upsert",
+            parent=self,
+        )
+        worker.sync_succeeded.connect(lambda _: self._load_saved_arenas())
+        worker.start()
+        self._venues_worker = worker
 
     def _on_arena_combo_changed(self, idx: int) -> None:
         if idx <= 0:
@@ -283,6 +299,12 @@ class AlbumHubWidget(QWidget):
         self.refresh_btn.clicked.connect(self.refresh_albums_requested.emit)
         header_row.addWidget(self.refresh_btn)
 
+        self.manage_arenas_btn = QPushButton("Kelola Arena", list_card)
+        self.manage_arenas_btn.setIcon(svg_icon("cloud", color="#3c4043", size=14))
+        self.manage_arenas_btn.setToolTip("Kelola preset arena dan sinkronkan dengan website Mini Soccer Docs")
+        self.manage_arenas_btn.clicked.connect(self._on_manage_arenas_direct)
+        header_row.addWidget(self.manage_arenas_btn)
+
         self.create_single_btn = QPushButton("Create Single Album", list_card)
         self.create_single_btn.setIcon(svg_icon("album", color="#3c4043", size=14))
         self.create_single_btn.clicked.connect(self.open_create_single_dialog)
@@ -332,6 +354,12 @@ class AlbumHubWidget(QWidget):
         if dlg.exec() == QDialog.Accepted:
             venue, team = dlg.values()
             self.submit_event(venue, team)
+
+    def _on_manage_arenas_direct(self) -> None:
+        if not self.db:
+            return
+        dlg = ManageArenasDialog(db=self.db, website_client=self.website_client, parent=self)
+        dlg.exec()
 
     def open_create_single_dialog(self) -> None:
         dlg = CreateSingleAlbumDialog(parent=self)
