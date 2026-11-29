@@ -189,6 +189,16 @@ class CreateDualAlbumDialog(QDialog):
             return
         self.accept()
 
+    def done(self, result: int) -> None:
+        if self._venues_worker and self._venues_worker.isRunning():
+            self._venues_worker.wait(3000)
+        super().done(result)
+
+    def closeEvent(self, event) -> None:
+        if self._venues_worker and self._venues_worker.isRunning():
+            self._venues_worker.wait(3000)
+        super().closeEvent(event)
+
     def values(self) -> tuple:
         return self.venue_input.text().strip(), self.team_input.text().strip()
 

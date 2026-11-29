@@ -51,6 +51,9 @@ def compress_local_image_data_url(file_path: str, max_size: int = 800) -> Option
         return file_to_image_data_url(file_path)
 
 
+_ACTIVE_SYNC_WORKERS = set()
+
+
 class VenuesSyncWorker(QThread):
     """Background worker synchronizing arenas between RotateFlow database and website."""
 
@@ -65,11 +68,13 @@ class VenuesSyncWorker(QThread):
         mode: str = "replace",
         parent=None,
     ):
-        super().__init__(parent)
+        super().__init__(None)
         self.client = client
         self.venues_payload = venues_payload
         self.db = db
         self.mode = mode
+        _ACTIVE_SYNC_WORKERS.add(self)
+        self.finished.connect(lambda: _ACTIVE_SYNC_WORKERS.discard(self))
 
     def run(self) -> None:
         try:
@@ -82,11 +87,18 @@ class VenuesSyncWorker(QThread):
                         r_img = rv.get("imageUrl") or None
                         r_city = rv.get("city") or None
                         if r_name:
-                            self.db.save_arena(name=r_name, image_url=r_img, city=r_city)
+                            existing = self.db.get_arena_by_name(r_name)
+                            if not existing:
+                                self.db.save_arena(name=r_name, image_url=r_img, city=r_city)
+                            else:
+                                new_img = r_img if (r_img and not existing.image_url) else existing.image_url
+                                new_city = r_city if (r_city and not existing.city) else existing.city
+                                if new_img != existing.image_url or new_city != existing.city:
+                                    self.db.save_arena(name=r_name, image_url=new_img, city=new_city, arena_id=existing.id)
                 except Exception:
                     pass
 
-            # 2. Push local venues to website with mode="upsert" (preserves existing)
+            # 2. Push local venues to website with mode (replace / upsert)
             payload = self.venues_payload
             if payload is None and self.db is not None:
                 payload = prepare_venues_payload(self.db.get_all_arenas())
@@ -450,7 +462,6 @@ class ManageArenasDialog(QDialog):
             client=self.website_client,
             db=self.db,
             mode="replace",
-            parent=self,
         )
 
         def _on_success(res):

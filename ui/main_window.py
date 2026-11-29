@@ -34,6 +34,7 @@ from .queue_widget import QueueTableWidget
 from .settings_dialog import SettingsDialog
 from .upload_dialog import UploadSelectionDialog, UploadCompleteLinksDialog, format_bytes
 from .website_sync_dialog import WebsiteSyncDialog, WebsiteSyncSuccessDialog, WebsiteIngestWorker
+from .arena_dialog import VenuesSyncWorker
 
 
 class MainWindow(QMainWindow):
@@ -624,6 +625,17 @@ class MainWindow(QMainWindow):
         if not venue:
             QMessageBox.warning(self, "Venue Required", "Please enter a Venue name first.")
             return
+
+        # Auto-save arena preset if new and sync in background
+        existing_arena = self.db.get_arena_by_name(venue)
+        if not existing_arena:
+            try:
+                self.db.save_arena(name=venue)
+                client = self.website_client or MiniSoccerDocsClient()
+                w = VenuesSyncWorker(client=client, db=self.db, mode="replace")
+                w.start()
+            except Exception:
+                pass
 
         slowmo_title, goal_title = EventProject.format_album_titles(venue, team)
         slowmo_alb = self._provision_album(slowmo_title)
@@ -1804,6 +1816,25 @@ class MainWindow(QMainWindow):
         vals = dlg.values()
         if not vals:
             return
+
+        # Auto-save arena if new or update image if missing
+        v_name = (vals.get("venueName") or "").strip()
+        if v_name:
+            v_img = vals.get("imageUrl")
+            existing_arena = self.db.get_arena_by_name(v_name)
+            if not existing_arena:
+                try:
+                    self.db.save_arena(name=v_name, image_url=v_img)
+                    client = self.website_client or MiniSoccerDocsClient()
+                    w = VenuesSyncWorker(client=client, db=self.db, mode="replace")
+                    w.start()
+                except Exception:
+                    pass
+            elif v_img and not existing_arena.image_url:
+                try:
+                    self.db.save_arena(name=v_name, image_url=v_img, arena_id=existing_arena.id)
+                except Exception:
+                    pass
 
         # If user entered or clipboard-captured public shareable URLs, save them to the albums
         if vals.get("slowMotionUrl") and proj.slowmo_album_id:

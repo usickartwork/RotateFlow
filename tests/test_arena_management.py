@@ -144,6 +144,7 @@ def test_create_dual_album_dialog_arena_dropdown(qapp, temp_db):
     venue, team = dlg.values()
     assert venue == "Viva Mini Soccer"
     assert team == "Garuda FC"
+    dlg.close()
 
 
 def test_website_sync_dialog_arena_dropdown(qapp, temp_db):
