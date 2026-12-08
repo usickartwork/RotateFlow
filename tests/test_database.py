@@ -84,3 +84,40 @@ def test_queue_records_survive_application_restart(temp_db):
     assert len(jobs) == 1
     assert jobs[0].original_filename == "session1.mp4"
     assert jobs[0].status == JobStatus.READY
+
+
+def test_legacy_unique_source_path_migration(temp_db):
+    import sqlite3
+    with tempfile.TemporaryDirectory() as td:
+        legacy_db_path = os.path.join(td, "legacy.db")
+        conn = sqlite3.connect(legacy_db_path)
+        conn.execute("""
+            CREATE TABLE jobs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                original_filename TEXT NOT NULL,
+                source_path TEXT NOT NULL UNIQUE,
+                file_size INTEGER NOT NULL,
+                file_extension TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'PENDING',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+        """)
+        conn.execute(
+            "INSERT INTO jobs (original_filename, source_path, file_size, file_extension, status, created_at, updated_at) "
+            "VALUES ('C0001.MP4', '/Volumes/Untitled/PRIVATE/M4ROOT/CLIP/C0001.MP4', 1000, '.mp4', 'UPLOADED', 't', 't');"
+        )
+        conn.commit()
+        conn.close()
+
+        db = DatabaseManager(legacy_db_path)
+        j2 = db.insert_job(Job(
+            original_filename="C0001.MP4",
+            source_path="/Volumes/Untitled/PRIVATE/M4ROOT/CLIP/C0001.MP4",
+            file_size=2000,
+            file_extension=".mp4",
+            project_id=2,
+            status=JobStatus.READY,
+        ))
+        assert j2.id is not None
+        assert len(db.get_all_jobs()) == 2

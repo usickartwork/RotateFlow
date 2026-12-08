@@ -14,7 +14,7 @@ class DatabaseManager:
     COLUMNS_SCHEMA: Dict[str, str] = {
         "id": "INTEGER PRIMARY KEY AUTOINCREMENT",
         "original_filename": "TEXT NOT NULL",
-        "source_path": "TEXT NOT NULL UNIQUE",
+        "source_path": "TEXT NOT NULL",
         "file_size": "INTEGER NOT NULL",
         "file_extension": "TEXT NOT NULL",
         "status": "TEXT NOT NULL DEFAULT 'PENDING'",
@@ -73,7 +73,7 @@ class DatabaseManager:
                 CREATE TABLE IF NOT EXISTS jobs (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     original_filename TEXT NOT NULL,
-                    source_path TEXT NOT NULL UNIQUE,
+                    source_path TEXT NOT NULL,
                     file_size INTEGER NOT NULL,
                     file_extension TEXT NOT NULL,
                     status TEXT NOT NULL DEFAULT 'PENDING',
@@ -90,6 +90,34 @@ class DatabaseManager:
             for col_name, col_def in self.COLUMNS_SCHEMA.items():
                 if col_name not in existing_cols:
                     cursor.execute(f"ALTER TABLE jobs ADD COLUMN {col_name} {col_def.split('PRIMARY KEY')[0]};")
+
+            # 2b. Migration: remove legacy global UNIQUE constraint on jobs.source_path
+            # so reused SD card paths (e.g. C0001.MP4) can be imported into new events/albums
+            has_unique_source = False
+            cursor.execute("PRAGMA index_list(jobs);")
+            for idx in cursor.fetchall():
+                if idx["unique"]:
+                    idx_name = idx["name"]
+                    cursor.execute(f"PRAGMA index_info('{idx_name}');")
+                    cols = [c["name"] for c in cursor.fetchall()]
+                    if cols == ["source_path"]:
+                        has_unique_source = True
+                        break
+
+            if has_unique_source:
+                conn.commit()
+                conn.execute("PRAGMA foreign_keys=OFF;")
+                col_defs = ",\n                    ".join(
+                    f"{col_name} {col_def}" for col_name, col_def in self.COLUMNS_SCHEMA.items()
+                )
+                col_names = ", ".join(self.COLUMNS_SCHEMA.keys())
+                conn.execute("BEGIN IMMEDIATE;")
+                conn.execute(f"CREATE TABLE jobs_migrated (\n                    {col_defs}\n                );")
+                conn.execute(f"INSERT INTO jobs_migrated ({col_names}) SELECT {col_names} FROM jobs;")
+                conn.execute("DROP TABLE jobs;")
+                conn.execute("ALTER TABLE jobs_migrated RENAME TO jobs;")
+                conn.commit()
+                conn.execute("PRAGMA foreign_keys=ON;")
 
             # 3. Indexes for jobs
             conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status);")
@@ -310,10 +338,10 @@ class DatabaseManager:
             return None
 
     def get_job_by_source_path(self, source_path: str) -> Optional[Job]:
-        """Fetch single job by source_path."""
+        """Fetch the most recent job matching source_path."""
         with self._get_connection() as conn:
             cursor = conn.cursor()
-            cursor.execute("SELECT * FROM jobs WHERE source_path = ?;", (source_path,))
+            cursor.execute("SELECT * FROM jobs WHERE source_path = ? ORDER BY id DESC LIMIT 1;", (source_path,))
             row = cursor.fetchone()
             if row:
                 return Job.from_row(dict(row))

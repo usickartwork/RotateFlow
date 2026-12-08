@@ -994,7 +994,7 @@ class MainWindow(QMainWindow):
 
     def _on_files_dropped(self, paths: List[str]) -> None:
         sorted_paths = sorted(paths, key=lambda p: natural_sort_key(os.path.basename(p)))
-        existing_jobs = self.db.get_all_jobs()
+        existing_jobs = self._get_workspace_jobs()
         existing_paths: Set[str] = {os.path.normpath(j.source_path) for j in existing_jobs}
 
         valid_results, invalid_results, duplicates = FileValidator.validate_batch(sorted_paths, existing_paths)
@@ -1037,6 +1037,7 @@ class MainWindow(QMainWindow):
                 pass
 
         self._load_persisted_jobs()
+        self._refresh_album_hub()
 
         if duplicates:
             count = len(duplicates)
@@ -1451,20 +1452,22 @@ class MainWindow(QMainWindow):
         for j in selected_failed:
             if j.id is None:
                 continue
-            has_valid_processed = False
-            if j.processed_path and os.path.isfile(j.processed_path) and os.path.getsize(j.processed_path) > 0:
+            has_processed_file = bool(
+                j.status == JobStatus.COMPLETED
+                and j.processed_path
+                and os.path.isfile(j.processed_path)
+                and os.path.getsize(j.processed_path) > 0
+            )
+            if has_processed_file:
                 try:
                     meta = MetadataExtractor.extract_metadata(j.processed_path)
                     if meta.is_valid_video and meta.duration and meta.duration > 0:
-                        has_valid_processed = True
                         actual_hash = RotationEngine._compute_file_sha256(j.processed_path)
                         if actual_hash != j.processed_hash:
                             self.db.update_job_processed_hash(j.id, actual_hash)
                             j.processed_hash = actual_hash
                 except Exception:
-                    has_valid_processed = False
-
-            if has_valid_processed:
+                    pass
                 upload_retry_ids.append(j.id)
             else:
                 self.db.reset_job_for_retry(j.id)

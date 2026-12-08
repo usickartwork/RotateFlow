@@ -92,7 +92,17 @@ class DropZoneWidget(QWidget):
         paths: List[str] = []
         for url in event.mimeData().urls():
             local_path = url.toLocalFile()
-            if local_path:
+            if not local_path:
+                continue
+            if os.path.isdir(local_path):
+                for root, dirs, files in os.walk(local_path):
+                    dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+                    for fname in sorted(files):
+                        if fname.startswith("."):
+                            continue
+                        if os.path.splitext(fname)[1].lower() in (".mp4", ".mov"):
+                            paths.append(os.path.join(root, fname))
+            else:
                 paths.append(local_path)
 
         if paths:

@@ -691,5 +691,49 @@ def test_website_sync_unblocked_when_failed_footage_exists(qapp, app_env):
     assert ready_to_send_now is True
 
 
+def test_reused_sd_card_source_path_allowed_across_different_events(qapp, app_env):
+    from storage.models import AlbumRecord, EventProject
+
+    db = app_env["db"]
+    window = app_env["window"]
+    td = app_env["temp_dir"]
+
+    sd_file = os.path.join(td, "C0001.MP4")
+    with open(sd_file, "wb") as f:
+        f.write(b"SD_CLIP_BYTES")
+
+    # Event 1
+    a1 = db.create_or_update_album(AlbumRecord(google_album_id="E1_S", title="Slowmo E1", is_writeable=True))
+    a2 = db.create_or_update_album(AlbumRecord(google_album_id="E1_G", title="Goal E1", is_writeable=True))
+    proj1 = db.create_event_project(EventProject(venue_name="Arena 1", team_name="Team A", slowmo_album_id=a1.id, goal_album_id=a2.id))
+
+    window.open_event_workspace(proj1.id)
+    window._on_files_dropped([sd_file])
+    if window.scanner_worker and window.scanner_worker.isRunning():
+        window.scanner_worker.wait(5000)
+    qapp.processEvents()
+    assert len(db.get_jobs_by_project(proj1.id)) == 1
+
+    # Dropping same file again inside SAME Event 1 -> skipped as duplicate
+    window._on_files_dropped([sd_file])
+    if window.scanner_worker and window.scanner_worker.isRunning():
+        window.scanner_worker.wait(5000)
+    qapp.processEvents()
+    assert len(db.get_jobs_by_project(proj1.id)) == 1
+
+    # Event 2 with same SD card file path -> MUST be imported (not skipped as duplicate)
+    b1 = db.create_or_update_album(AlbumRecord(google_album_id="E2_S", title="Slowmo E2", is_writeable=True))
+    b2 = db.create_or_update_album(AlbumRecord(google_album_id="E2_G", title="Goal E2", is_writeable=True))
+    proj2 = db.create_event_project(EventProject(venue_name="Arena 2", team_name="Team B", slowmo_album_id=b1.id, goal_album_id=b2.id))
+
+    window.open_event_workspace(proj2.id)
+    window._on_files_dropped([sd_file])
+    if window.scanner_worker and window.scanner_worker.isRunning():
+        window.scanner_worker.wait(5000)
+    qapp.processEvents()
+    assert len(db.get_jobs_by_project(proj2.id)) == 1
+    assert window.queue_table.rowCount() == 1
+
+
 
 
